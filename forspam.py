@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import json
 import os
 import re
 import time
+from collections import deque
 from datetime import datetime
 from threading import Thread
 from urllib.parse import urlparse
@@ -53,6 +55,7 @@ GROUPS_CACHE_FILE = _state_path("fonex_groups_cache.json")
 
 MAX_TOTAL_ACTIVE = 100
 MAX_TARGETS_PER_JOB = 10
+SERVER_LOG_LIMIT = 200
 
 KICK_KEYWORDS = (
     "session_revoked",
@@ -64,13 +67,6 @@ KICK_KEYWORDS = (
     "log out",
 )
 
-SESSION_ID_KEYWORDS = (
-    "wrong session id",
-    "security error while unpacking",
-    "session id",
-    "bad msg notification",
-)
-
 app = Flask(__name__)
 
 accounts = []
@@ -80,19 +76,22 @@ groups_by_acc = {}
 jobs = []
 clients_by_acc = {}
 pending_auth_by_acc = {}
-_acc_locks = {}
+acc_conn_locks = {}
+acc_send_locks = {}
+
+server_logs = deque(maxlen=SERVER_LOG_LIMIT)
 
 job_seq = 100
 event_seq = 1
 _refreshing_keys = set()
 
 state = {
-    "ping": "10 ms",
+    "ping": "12 ms",
     "cpu": "0",
     "ram": "0",
     "auth_msg": "آماده ورود شماره",
     "phone": "",
-    "healer_status": "متصل مستقل روی سرور",
+    "healer_status": "مستقل روی سرور",
     "soroush_connected": False,
     "kicked_out": False,
     "event_notice": "",
@@ -101,16 +100,25 @@ state = {
 bot_loop = None
 
 
-@app.after_request
-def add_cors(resp):
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Access-Control-Allow-Headers"] = "*"
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    return resp
-
-
 def now_str():
     return datetime.now().strftime("%H:%M:%S")
+
+
+def push_server_log(level, msg):
+    line = f"[{now_str()}] [{level}] {msg}"
+    server_logs.append(line)
+
+
+def get_conn_lock(acc_key):
+    if acc_key not in acc_conn_locks:
+        acc_conn_locks[acc_key] = asyncio.Lock()
+    return acc_conn_locks[acc_key]
+
+
+def get_send_lock(acc_key):
+    if acc_key not in acc_send_locks:
+        acc_send_locks[acc_key] = asyncio.Lock()
+    return acc_send_locks[acc_key]
 
 
 def emit_soroush_event(notice_text=""):
@@ -125,15 +133,6 @@ def norm_acc_key(val):
     s = str(val or "").strip().replace("\u200f", "").replace("\u200e", "")
     s = re.sub(r"[^\d+A-Za-z_-]", "", s)
     return s
-
-
-def get_acc_lock(acc_key):
-    k = norm_acc_key(acc_key) or "default"
-    lk = _acc_locks.get(k)
-    if lk is None:
-        lk = asyncio.Lock()
-        _acc_locks[k] = lk
-    return lk
 
 
 def get_active_account():
@@ -170,8 +169,10 @@ def add_log(job, text):
     logs = job.get("logs")
     if not isinstance(logs, list):
         logs = []
-    logs.append(f"[{now_str()}] {text}")
+    line = f"[{now_str()}] {text}"
+    logs.append(line)
     job["logs"] = logs[-25:]
+    push_server_log("JOB#" + str(job.get("id", "")), text)
 
 
 def parse_multi_texts(raw_val):
@@ -189,6 +190,24 @@ def parse_multi_texts(raw_val):
             pass
     parts = [p.strip() for p in re.split(r"\n?\|\|\|\n?", s) if p.strip()]
     return parts if parts else [s]
+
+
+def parse_delay_seconds(raw_sec, raw_ms=None):
+    if raw_sec is not None and str(raw_sec).strip() != "":
+        try:
+            val = float(str(raw_sec).strip())
+            if val > 0:
+                return max(0.05, min(3600.0, val))
+        except Exception:
+            pass
+    if raw_ms is not None and str(raw_ms).strip() != "":
+        try:
+            ms_val = float(str(raw_ms).strip())
+            if ms_val > 0:
+                return max(0.05, min(3600.0, ms_val / 1000.0))
+        except Exception:
+            pass
+    return 2.0
 
 
 def _atomic_write_json(filepath, data):
@@ -233,6 +252,7 @@ def save_sessions():
                 "key": a.get("key", ""),
                 "phone": a.get("phone", ""),
                 "name": a.get("name", ""),
+                "avatar": a.get("avatar", ""),
                 "session": a.get("session", ""),
             }
             for a in accounts
@@ -259,6 +279,7 @@ def load_sessions():
                     "key": key,
                     "phone": phone or key,
                     "name": str(item.get("name") or phone or key),
+                    "avatar": str(item.get("avatar") or ""),
                     "session": sess,
                     "connected": False,
                     "kicked": False,
@@ -271,6 +292,7 @@ def load_sessions():
             "key": ekey,
             "phone": env_phone,
             "name": env_phone,
+            "avatar": "",
             "session": env_sess,
             "connected": False,
             "kicked": False,
@@ -307,16 +329,26 @@ def load_jobs():
             j.setdefault("text_idx", 0)
             j.setdefault("t_idx", 0)
             j.setdefault("sent_burst", 0)
-            j.setdefault("speed_ms", 1000)
+
+            delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
+            j["delay_sec"] = delay_sec
+            j["speed_ms"] = int(round(delay_sec * 1000))
             j.setdefault("last_step_ms", 0)
-            j.setdefault("effective_delay_ms", int(j.get("speed_ms") or 1000))
+            j.setdefault("effective_delay_ms", int(round(delay_sec * 1000)))
+
+            max_c = max(0, int(j.get("max_count") or 0))
+            j["max_count"] = max_c
+            ok_c = max(0, int(j.get("ok") or 0))
+            j["ok"] = ok_c
+            fail_c = max(0, int(j.get("fail") or 0))
+            j["fail"] = fail_c
+            j["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
+
             j.setdefault("heal_state", "running-server" if j.get("running") else "paused")
             j.setdefault("last_error", "")
-            j.setdefault("ok", 0)
-            j.setdefault("fail", 0)
             j.setdefault("logs", [])
             if j.get("running"):
-                add_log(j, "SERVER-RESUME -> ادامه مستقیم روی سرور")
+                add_log(j, f"RESUME -> ادامه مستقیم روی سرور (هر {delay_sec:g} ثانیه)")
             cleaned.append(j)
     job_seq = max(max_num, 100 + len(cleaned))
     return cleaned
@@ -474,31 +506,6 @@ def is_kicked_error(err):
     return any(k in txt for k in KICK_KEYWORDS)
 
 
-def is_session_id_error(err):
-    txt = str(err or "").lower()
-    return any(k in txt for k in SESSION_ID_KEYWORDS)
-
-
-async def _close_client_clean(client_obj):
-    if client_obj is None:
-        return
-    for attr in ("disconnect", "close"):
-        fn = getattr(client_obj, attr, None)
-        if callable(fn):
-            try:
-                await maybe_await(fn(), timeout=4)
-            except Exception:
-                pass
-    for sess_attr in ("_client_session", "client_session", "_session"):
-        sub = getattr(client_obj, sess_attr, None)
-        close_fn = getattr(sub, "close", None)
-        if callable(close_fn):
-            try:
-                await maybe_await(close_fn(), timeout=3)
-            except Exception:
-                pass
-
-
 def mark_account_kicked(acc_key, reason="اکانت از سشن خارج شد."):
     for a in accounts:
         if a.get("key") == acc_key:
@@ -507,6 +514,7 @@ def mark_account_kicked(acc_key, reason="اکانت از سشن خارج شد.")
             a["session"] = ""
     clients_by_acc.pop(acc_key, None)
     save_sessions()
+    push_server_log("AUTH", f"اکانت {acc_key} از سشن خارج شد: {reason}")
 
     if acc_key == active_acc_key:
         state["soroush_connected"] = False
@@ -554,6 +562,30 @@ def pick_next_job_text(job):
     return chosen
 
 
+async def try_fetch_avatar_data_url(client, entity_or_me, fallback=""):
+    if not client or not entity_or_me:
+        return fallback
+    try:
+        raw_bytes = None
+        if hasattr(client, "download_profile_photo"):
+            res = await maybe_await(client.download_profile_photo(entity_or_me, file=bytes), timeout=6)
+            if isinstance(res, (bytes, bytearray)) and len(res) > 32:
+                raw_bytes = bytes(res)
+        elif hasattr(client, "download_media"):
+            photo = getattr(entity_or_me, "photo", None)
+            if photo is not None:
+                res = await maybe_await(client.download_media(photo, file=bytes), timeout=6)
+                if isinstance(res, (bytes, bytearray)) and len(res) > 32:
+                    raw_bytes = bytes(res)
+        if raw_bytes:
+            mime = "image/png" if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+    except Exception:
+        pass
+    return fallback
+
+
 def _classify_dialog_kind(d, entity):
     if getattr(d, "is_group", False) or getattr(d, "is_channel", False):
         return "group"
@@ -582,12 +614,10 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
 
     _refreshing_keys.add(target_key)
     try:
-        if force_alive:
-            alive = await check_acc_alive(target_key)
-            if not alive:
-                acc_obj = next((a for a in accounts if a.get("key") == target_key), None)
-                if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                    await connect_single_account(acc_obj)
+        if force_alive and not is_acc_ready(target_key):
+            acc_obj = next((a for a in accounts if a.get("key") == target_key), None)
+            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
+                await connect_single_account(acc_obj)
 
         c = get_acc_client(target_key)
         if not c:
@@ -614,15 +644,10 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
                 if is_kicked_error(e):
                     mark_account_kicked(target_key, str(e)[:80])
                     return []
-                if is_session_id_error(e):
+                if attempt == 0:
                     acc_obj = next((a for a in accounts if a.get("key") == target_key), None)
                     if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                        await connect_single_account(acc_obj, force_reconnect=True)
-                        c = get_acc_client(target_key)
-                elif attempt == 0:
-                    acc_obj = next((a for a in accounts if a.get("key") == target_key), None)
-                    if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                        await connect_single_account(acc_obj)
+                        await connect_single_account(acc_obj, force_new=True)
                         c = get_acc_client(target_key)
 
         items = []
@@ -646,6 +671,7 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
         if items:
             groups_by_acc[target_key] = items
             save_groups_cache()
+            push_server_log("CHATS", f"دریافت {len(items)} چت برای {get_acc_label(target_key)}")
             emit_soroush_event(f"لیست چت‌ها ({len(items)}) دریافت شد")
     finally:
         _refreshing_keys.discard(target_key)
@@ -658,7 +684,7 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
     return all_items
 
 
-async def connect_single_account(acc_obj, force_new=False, force_reconnect=False):
+async def connect_single_account(acc_obj, force_new=False):
     acc_key = acc_obj["key"]
     if not SoroushClient or not StringSession:
         return False
@@ -666,13 +692,17 @@ async def connect_single_account(acc_obj, force_new=False, force_reconnect=False
     if not sess and not force_new:
         return False
 
-    async with get_acc_lock(acc_key):
-        if sess and not force_new and not force_reconnect and is_acc_ready(acc_key):
+    lock = get_conn_lock(acc_key)
+    async with lock:
+        if not force_new and is_acc_ready(acc_key):
             return True
 
         prev = clients_by_acc.get(acc_key, {}).get("client")
-        clients_by_acc[acc_key] = {"client": prev, "ready": False}
-        await _close_client_clean(prev)
+        if prev is not None and hasattr(prev, "disconnect"):
+            try:
+                await maybe_await(prev.disconnect(), timeout=4)
+            except Exception:
+                pass
 
         for attempt in range(2):
             try:
@@ -682,11 +712,16 @@ async def connect_single_account(acc_obj, force_new=False, force_reconnect=False
                 if sess and hasattr(c, "get_me"):
                     me = await maybe_await(c.get_me(), timeout=7)
                     if me is None and attempt == 0:
-                        await _close_client_clean(c)
-                        await asyncio.sleep(0.35)
+                        await asyncio.sleep(0.4)
                         continue
-                    name = getattr(me, "first_name", None) or acc_obj.get("name") or acc_obj.get("phone") or acc_key
-                    acc_obj["name"] = str(name)
+                    fname = getattr(me, "first_name", None) or ""
+                    lname = getattr(me, "last_name", None) or ""
+                    full_name = f"{fname} {lname}".strip() or acc_obj.get("name") or acc_obj.get("phone") or acc_key
+                    acc_obj["name"] = str(full_name)
+                    av = await try_fetch_avatar_data_url(c, me, fallback=acc_obj.get("avatar", ""))
+                    if av:
+                        acc_obj["avatar"] = av
+
                 acc_obj["connected"] = True
                 acc_obj["kicked"] = False
                 clients_by_acc[acc_key] = {"client": c, "ready": True if sess else False}
@@ -697,6 +732,7 @@ async def connect_single_account(acc_obj, force_new=False, force_reconnect=False
                     state["healer_status"] = "متصل مستقل روی سرور" if sess else "در انتظار ورود"
                 if sess:
                     save_sessions()
+                    push_server_log("CONN", f"اکانت {acc_obj.get('name') or acc_key} به سروش وصل شد")
                     emit_soroush_event(f"سروش مستقیم به سرور وصل شد ({acc_obj.get('name') or acc_key})")
                     if not groups_by_acc.get(acc_key):
                         asyncio.create_task(refresh_groups(acc_key, force_alive=False))
@@ -706,11 +742,10 @@ async def connect_single_account(acc_obj, force_new=False, force_reconnect=False
                     mark_account_kicked(acc_key, str(e)[:80])
                     return False
                 if attempt == 0:
-                    await asyncio.sleep(0.45)
+                    await asyncio.sleep(0.5)
                     continue
-                clients_by_acc.pop(acc_key, None)
                 return False
-    return False
+        return False
 
 
 async def ensure_accounts_connected():
@@ -752,14 +787,6 @@ async def check_acc_alive(acc_key):
         if is_kicked_error(e):
             mark_account_kicked(acc_key, str(e)[:80])
             return False
-        if is_session_id_error(e):
-            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                await connect_single_account(acc_obj, force_reconnect=True)
-                return is_acc_ready(acc_key)
-        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-        if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-            asyncio.create_task(connect_single_account(acc_obj))
         return True
 
 
@@ -771,12 +798,14 @@ async def do_send_code(phone):
     state["phone"] = phone
     state["kicked_out"] = False
     state["auth_msg"] = "در حال ارسال کد از طریق سرور..."
+    push_server_log("AUTH", f"درخواست ارسال کد برای {phone}")
 
     if not any(a.get("key") == acc_key for a in accounts):
         accounts.append({
             "key": acc_key,
             "phone": phone,
             "name": phone,
+            "avatar": "",
             "session": "",
             "connected": False,
             "kicked": False,
@@ -793,53 +822,58 @@ async def do_send_code(phone):
         state["auth_msg"] = "کتابخانه splusthon روی سرور نصب نیست."
         return
 
-    async with get_acc_lock(acc_key):
-        last_err = None
-        for attempt in range(3):
-            try:
-                prev = clients_by_acc.get(acc_key, {}).get("client")
-                await _close_client_clean(prev)
+    last_err = None
+    for attempt in range(3):
+        try:
+            prev = clients_by_acc.get(acc_key, {}).get("client")
+            if prev is not None and hasattr(prev, "disconnect"):
+                try:
+                    await maybe_await(prev.disconnect(), timeout=4)
+                except Exception:
+                    pass
 
-                c = SoroushClient(StringSession())
-                clients_by_acc[acc_key] = {"client": c, "ready": False}
-                await maybe_await(c.connect(), timeout=16)
+            c = SoroushClient(StringSession())
+            clients_by_acc[acc_key] = {"client": c, "ready": False}
+            await maybe_await(c.connect(), timeout=16)
 
-                res = None
-                sent_ok = False
-                for fn_call in (
-                    lambda: c.send_code_request(phone) if hasattr(c, "send_code_request") else None,
-                    lambda: c.send_code(phone) if hasattr(c, "send_code") else None,
-                    lambda: c.sign_in(phone=phone) if hasattr(c, "sign_in") else None,
-                ):
-                    coro = fn_call()
-                    if coro is not None:
-                        try:
-                            res = await maybe_await(coro, timeout=16)
-                            sent_ok = True
-                            break
-                        except TypeError:
-                            continue
+            res = None
+            sent_ok = False
+            for fn_call in (
+                lambda: c.send_code_request(phone) if hasattr(c, "send_code_request") else None,
+                lambda: c.send_code(phone) if hasattr(c, "send_code") else None,
+                lambda: c.sign_in(phone=phone) if hasattr(c, "sign_in") else None,
+            ):
+                coro = fn_call()
+                if coro is not None:
+                    try:
+                        res = await maybe_await(coro, timeout=16)
+                        sent_ok = True
+                        break
+                    except TypeError:
+                        continue
 
-                if not sent_ok:
-                    raise RuntimeError("متد ارسال کد در splusthon یافت نشد.")
+            if not sent_ok:
+                raise RuntimeError("متد ارسال کد در splusthon یافت نشد.")
 
-                code_hash = getattr(res, "phone_code_hash", None)
-                if not code_hash and isinstance(res, dict):
-                    code_hash = res.get("phone_code_hash")
+            code_hash = getattr(res, "phone_code_hash", None)
+            if not code_hash and isinstance(res, dict):
+                code_hash = res.get("phone_code_hash")
 
-                pending_auth_by_acc[acc_key] = {
-                    "phone": phone,
-                    "phone_code_hash": code_hash,
-                }
-                state["auth_msg"] = f"کد برای {phone} از طریق سرور ارسال شد؛ کد را وارد کنید."
-                return
-            except Exception as e:
-                last_err = e
-                if attempt < 2:
-                    await asyncio.sleep(0.8)
-                    continue
+            pending_auth_by_acc[acc_key] = {
+                "phone": phone,
+                "phone_code_hash": code_hash,
+            }
+            state["auth_msg"] = f"کد برای {phone} از طریق سرور ارسال شد؛ کد را وارد کنید."
+            push_server_log("AUTH", f"کد تایید برای {phone} ارسال شد")
+            return
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                await asyncio.sleep(0.8)
+                continue
 
-        state["auth_msg"] = f"خطا در ارسال کد: {last_err or 'عدم پاسخ سرور'}"
+    state["auth_msg"] = f"خطا در ارسال کد: {last_err or 'عدم پاسخ سرور'}"
+    push_server_log("ERR", f"خطا در ارسال کد {phone}: {last_err}")
 
 
 async def do_verify_code(code):
@@ -851,87 +885,97 @@ async def do_verify_code(code):
     phone_code_hash = pend.get("phone_code_hash")
     state["auth_msg"] = "در حال تأیید کد روی سرور..."
 
-    async with get_acc_lock(acc_key):
-        try:
-            c = get_acc_client(acc_key)
-            if not c:
-                if SoroushClient and StringSession:
-                    c = SoroushClient(StringSession())
-                    clients_by_acc[acc_key] = {"client": c, "ready": False}
-                    await maybe_await(c.connect(), timeout=15)
-                else:
-                    raise RuntimeError("کلاینت آماده نیست.")
+    try:
+        c = get_acc_client(acc_key)
+        if not c:
+            if SoroushClient and StringSession:
+                c = SoroushClient(StringSession())
+                clients_by_acc[acc_key] = {"client": c, "ready": False}
+                await maybe_await(c.connect(), timeout=15)
+            else:
+                raise RuntimeError("کلاینت آماده نیست.")
 
-            signed = False
-            attempts = []
-            if phone_code_hash:
-                attempts.extend([
-                    lambda: c.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash),
-                    lambda: c.sign_in(phone, code, phone_code_hash),
-                ])
+        signed = False
+        attempts = []
+        if phone_code_hash:
             attempts.extend([
-                lambda: c.sign_in(phone=phone, code=code),
-                lambda: c.sign_in(phone, code),
+                lambda: c.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash),
+                lambda: c.sign_in(phone, code, phone_code_hash),
             ])
+        attempts.extend([
+            lambda: c.sign_in(phone=phone, code=code),
+            lambda: c.sign_in(phone, code),
+        ])
 
-            last_type_err = None
-            for fn in attempts:
-                try:
-                    await maybe_await(fn(), timeout=15)
-                    signed = True
-                    break
-                except TypeError as te:
-                    last_type_err = te
-                    continue
-
-            if not signed and last_type_err:
-                raise last_type_err
-
-            sess = c.session.save() if getattr(c, "session", None) else ""
-            clients_by_acc[acc_key] = {"client": c, "ready": True}
-            pending_auth_by_acc.pop(acc_key, None)
-
-            name = phone
+        last_type_err = None
+        for fn in attempts:
             try:
-                me = await maybe_await(c.get_me(), timeout=6)
-                if me and getattr(me, "first_name", None):
-                    name = str(me.first_name)
-            except Exception:
-                pass
+                await maybe_await(fn(), timeout=15)
+                signed = True
+                break
+            except TypeError as te:
+                last_type_err = te
+                continue
 
-            found = False
-            for a in accounts:
-                if a.get("key") == acc_key:
-                    a["phone"] = phone
-                    a["name"] = name
-                    a["session"] = sess
-                    a["connected"] = True
-                    a["kicked"] = False
-                    found = True
-                    break
-            if not found:
-                accounts.append({
-                    "key": acc_key,
-                    "phone": phone,
-                    "name": name,
-                    "session": sess,
-                    "connected": True,
-                    "kicked": False,
-                })
+        if not signed and last_type_err:
+            raise last_type_err
 
-            active_acc_key = acc_key
-            save_sessions()
-            state["kicked_out"] = False
-            state["soroush_connected"] = True
-            state["healer_status"] = "متصل مستقل روی سرور"
-            state["auth_msg"] = f"اکانت {name} مستقیم به سرور متصل شد."
-            emit_soroush_event(f"اکانت {name} به سرور وصل شد")
-            try:
-                await refresh_groups(acc_key, force_alive=False)
-            except Exception:
-                pass
-        except Exception as e:
-            state["auth_msg"] = f"خطا در تأیید کد: {e}"
+        sess = c.session.save() if getattr(c, "session", None) else ""
+        clients_by_acc[acc_key] = {"client": c, "ready": True}
+        pending_auth_by_acc.pop(acc_key, None)
+
+        name = phone
+        avatar_url = ""
+        try:
+            me = await maybe_await(c.get_me(), timeout=6)
+            if me:
+                fname = getattr(me, "first_name", None) or ""
+                lname = getattr(me, "last_name", None) or ""
+                full_n = f"{fname} {lname}".strip()
+                if full_n:
+                    name = str(full_n)
+                avatar_url = await try_fetch_avatar_data_url(c, me, fallback="")
+        except Exception:
+            pass
+
+        found = False
+        for a in accounts:
+            if a.get("key") == acc_key:
+                a["phone"] = phone
+                a["name"] = name
+                if avatar_url:
+                    a["avatar"] = avatar_url
+                a["session"] = sess
+                a["connected"] = True
+                a["kicked"] = False
+                found = True
+                break
+        if not found:
+            accounts.append({
+                "key": acc_key,
+                "phone": phone,
+                "name": name,
+                "avatar": avatar_url,
+                "session": sess,
+                "connected": True,
+                "kicked": False,
+            })
+
+        active_acc_key = acc_key
+        save_sessions()
+        state["kicked_out"] = False
+        state["soroush_connected"] = True
+        state["healer_status"] = "متصل مستقل روی سرور"
+        state["auth_msg"] = f"اکانت {name} مستقیم به سرور متصل شد."
+        push_server_log("AUTH", f"اکانت {name} ({phone}) با موفقیت وارد شد")
+        emit_soroush_event(f"اکانت {name} به سرور وصل شد")
+        try:
+            await refresh_groups(acc_key, force_alive=False)
+        except Exception:
+            pass
+    except Exception as e:
+        state["auth_msg"] = f"خطا در تأیید کد: {e}"
+        push_server_log("ERR", f"خطا در تایید کد {phone}: {e}")
 
 
 async def find_channel_in_dialogs(acc_key, raw_chat):
@@ -971,10 +1015,6 @@ async def find_channel_in_dialogs(acc_key, raw_chat):
         except Exception as e:
             if is_kicked_error(e):
                 mark_account_kicked(acc_key, str(e)[:80])
-            elif is_session_id_error(e):
-                acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-                if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                    await connect_single_account(acc_obj, force_reconnect=True)
 
     return candidates, matched_name
 
@@ -1000,11 +1040,6 @@ async def fetch_single_message(acc_key, raw_chat, msg_id):
             if is_kicked_error(e):
                 mark_account_kicked(acc_key, str(e)[:80])
                 return None, resolved_chat, channel_name
-            if is_session_id_error(e):
-                acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-                if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                    await connect_single_account(acc_obj, force_reconnect=True)
-                    c = get_acc_client(acc_key)
             continue
 
     for peer in peer_cands:
@@ -1036,9 +1071,9 @@ async def read_channel_message_from_link(acc_key, link_raw):
     note = ""
     if not found_text:
         if is_acc_ready(acc_key):
-            note = f"متن مستقیم پیام #{msg_id} خوانده نشد؛ متن را وارد کن و «تأیید پیام» بزن."
+            note = f"متن مستقیم پیام #{msg_id} خوانده نشد؛ متن را وارد کن و «تایید محتوای پیام» بزن."
         else:
-            note = "اکانت متصل نیست؛ متن را وارد کن و «تأیید پیام» بزن."
+            note = "اکانت متصل نیست؛ متن را وارد کن و «تایید محتوای پیام» بزن."
 
     return {
         "ok": True,
@@ -1058,22 +1093,22 @@ async def send_reply_message(c, peer_or_list, text_payload, reply_to_id):
     for peer in peers:
         for kw_name in ("reply_to", "reply_to_msg_id"):
             try:
-                await maybe_await(c.send_message(peer, text_payload, **{kw_name: int(reply_to_id)}), timeout=7)
+                await maybe_await(c.send_message(peer, text_payload, **{kw_name: int(reply_to_id)}), timeout=6)
                 return None
             except TypeError as te:
                 last_err = te
                 continue
             except Exception as e:
                 last_err = e
-                if is_kicked_error(e) or is_session_id_error(e):
+                if is_kicked_error(e):
                     raise
                 break
         try:
-            await maybe_await(c.send_message(peer, text_payload), timeout=7)
+            await maybe_await(c.send_message(peer, text_payload), timeout=6)
             return None
         except Exception as e2:
             last_err = e2
-            if is_kicked_error(e2) or is_session_id_error(e2):
+            if is_kicked_error(e2):
                 raise
             continue
     raise last_err if last_err else RuntimeError("ریپلای ارسال نشد.")
@@ -1081,102 +1116,129 @@ async def send_reply_message(c, peer_or_list, text_payload, reply_to_id):
 
 async def execute_job_step(job, raw_target, pre_text=None):
     acc_key = job.get("acc_key") or resolve_acc_key("")
-    c = get_acc_client(acc_key)
-    if not is_acc_ready(acc_key) or c is None:
-        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-        if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-            await connect_single_account(acc_obj)
-            c = get_acc_client(acc_key)
-    if not is_acc_ready(acc_key) or c is None:
-        raise RuntimeError("در حال اتصال مجدد مستقیم روی سرور...")
+    send_lock = get_send_lock(acc_key)
 
-    mode = job.get("mode") or "spam"
-    payload = str(pre_text if pre_text is not None else (job.get("payload") or ""))
-    dst_cands = peer_candidates(raw_target)
-    if not dst_cands:
-        raise ValueError("مقصد نامعتبر است.")
+    async with send_lock:
+        c = get_acc_client(acc_key)
+        if not is_acc_ready(acc_key) or c is None:
+            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
+                await connect_single_account(acc_obj)
+                c = get_acc_client(acc_key)
+        if not is_acc_ready(acc_key) or c is None:
+            raise RuntimeError("در حال اتصال مجدد مستقیم روی سرور...")
 
-    if mode == "reply":
-        reply_msg_id = int(job.get("msg_id") or 0)
-        if reply_msg_id <= 0:
-            raise ValueError("شناسه پیام برای ریپلای معتبر نیست.")
-        await send_reply_message(c, dst_cands, payload, reply_msg_id)
-        add_log(job, f"SERVER REPLY OK -> {clean_target(raw_target)} (#{reply_msg_id})")
-        return
+        mode = job.get("mode") or "spam"
+        payload = str(pre_text if pre_text is not None else (job.get("payload") or ""))
+        dst_cands = peer_candidates(raw_target)
+        if not dst_cands:
+            raise ValueError("مقصد نامعتبر است.")
 
-    if mode == "forward":
-        src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
-        msg_id = int(job.get("msg_id") or 0)
-        sent_ok = False
-        last_err = None
+        if mode == "reply":
+            reply_msg_id = int(job.get("msg_id") or 0)
+            if reply_msg_id <= 0:
+                raise ValueError("شناسه پیام برای ریپلای معتبر نیست.")
+            await send_reply_message(c, dst_cands, payload, reply_msg_id)
+            add_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_msg_id})")
+            return
 
-        if src_cands and msg_id > 0:
-            for fn_name in ("forward_messages", "forward_message"):
-                fn = getattr(c, fn_name, None)
-                if not callable(fn):
-                    continue
-                for dst_p in dst_cands:
-                    for src_p in src_cands:
-                        for call_fn in (
-                            lambda: fn(dst_p, msg_id, from_peer=src_p),
-                            lambda: fn(dst_p, [msg_id], from_peer=src_p),
-                        ):
-                            try:
-                                await maybe_await(call_fn(), timeout=8)
-                                sent_ok = True
-                                add_log(job, f"SERVER FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+        if mode == "forward":
+            src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
+            msg_id = int(job.get("msg_id") or 0)
+            sent_ok = False
+            last_err = None
+
+            if src_cands and msg_id > 0:
+                for fn_name in ("forward_messages", "forward_message"):
+                    fn = getattr(c, fn_name, None)
+                    if not callable(fn):
+                        continue
+                    for dst_p in dst_cands:
+                        for src_p in src_cands:
+                            for call_fn in (
+                                lambda: fn(dst_p, msg_id, from_peer=src_p),
+                                lambda: fn(dst_p, [msg_id], from_peer=src_p),
+                            ):
+                                try:
+                                    await maybe_await(call_fn(), timeout=6)
+                                    sent_ok = True
+                                    add_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                                    break
+                                except TypeError:
+                                    continue
+                                except Exception as e:
+                                    last_err = e
+                                    if is_kicked_error(e):
+                                        raise
+                            if sent_ok:
                                 break
-                            except TypeError:
-                                continue
-                            except Exception as e:
-                                last_err = e
-                                if is_kicked_error(e) or is_session_id_error(e):
-                                    raise
                         if sent_ok:
                             break
                     if sent_ok:
                         break
-                if sent_ok:
-                    break
 
-        if not sent_ok and payload.strip():
-            for dst_p in dst_cands:
-                try:
-                    await maybe_await(c.send_message(dst_p, payload), timeout=8)
-                    sent_ok = True
-                    add_log(job, f"SERVER FWD/MSG OK -> {clean_target(raw_target)} (#{msg_id})")
-                    break
-                except Exception as e:
-                    last_err = e
-                    if is_kicked_error(e) or is_session_id_error(e):
-                        raise
+            if not sent_ok and payload.strip():
+                for dst_p in dst_cands:
+                    try:
+                        await maybe_await(c.send_message(dst_p, payload), timeout=6)
+                        sent_ok = True
+                        add_log(job, f"FWD/MSG OK -> {clean_target(raw_target)} (#{msg_id})")
+                        break
+                    except Exception as e:
+                        last_err = e
+                        if is_kicked_error(e):
+                            raise
 
-        if not sent_ok:
-            raise last_err if last_err else RuntimeError("فوروارد انجام نشد.")
-        return
-
-    last_err = None
-    for peer in dst_cands:
-        try:
-            await maybe_await(c.send_message(peer, payload), timeout=8)
-            add_log(job, f"SERVER SPAM OK -> {clean_target(raw_target)}")
+            if not sent_ok:
+                raise last_err if last_err else RuntimeError("فوروارد انجام نشد.")
             return
-        except Exception as e:
-            last_err = e
-            if is_kicked_error(e) or is_session_id_error(e):
-                raise
-    raise last_err if last_err else RuntimeError("ارسال اسپم ناموفق بود.")
+
+        last_err = None
+        for peer in dst_cands:
+            try:
+                await maybe_await(c.send_message(peer, payload), timeout=6)
+                add_log(job, f"SEND OK -> {clean_target(raw_target)}")
+                return
+            except Exception as e:
+                last_err = e
+                if is_kicked_error(e):
+                    raise
+        raise last_err if last_err else RuntimeError("ارسال پیام ناموفق بود.")
 
 
 async def run_job_worker(job):
+    last_sent_at = None
+
     while job in jobs:
         if not job.get("running"):
-            await asyncio.sleep(0.15)
+            last_sent_at = None
+            await asyncio.sleep(0.05)
             continue
 
-        cycle_start = time.monotonic()
-        configured_delay_ms = max(40, int(job.get("speed_ms") or 1000))
-        job["speed_ms"] = configured_delay_ms
+        delay_sec = parse_delay_seconds(job.get("delay_sec"), job.get("speed_ms"))
+        job["delay_sec"] = delay_sec
+        job["speed_ms"] = int(round(delay_sec * 1000))
+
+        max_c = max(0, int(job.get("max_count") or 0))
+        ok_c = max(0, int(job.get("ok") or 0))
+        if max_c > 0 and ok_c >= max_c:
+            job["running"] = False
+            job["remaining_count"] = 0
+            job["heal_state"] = "completed"
+            add_log(job, f"DONE -> تعداد تعیین‌شده ({max_c}) تکمیل شد")
+            save_jobs()
+            continue
+
+        now_m = time.monotonic()
+        if last_sent_at is not None:
+            elapsed = now_m - last_sent_at
+            if elapsed < delay_sec:
+                wait_s = min(0.05, delay_sec - elapsed)
+                await asyncio.sleep(max(0.005, wait_s))
+                continue
+
+        # تنظیم دقیق زمان ارسال فعلی به عنوان مرجع فاصله زمانی بعدی
+        last_sent_at = time.monotonic()
 
         acc_key = job.get("acc_key") or resolve_acc_key("")
         if not is_acc_ready(acc_key):
@@ -1186,15 +1248,7 @@ async def run_job_worker(job):
             if not is_acc_ready(acc_key):
                 job["heal_state"] = "reconnecting-server"
                 job["last_error"] = "تلاش خودکار سرور برای حفظ اتصال..."
-                await asyncio.sleep(0.35)
                 continue
-
-        max_c = int(job.get("max_count") or 0)
-        if max_c > 0 and (int(job.get("ok") or 0) + int(job.get("fail") or 0)) >= max_c:
-            job["running"] = False
-            job["heal_state"] = "completed"
-            save_jobs()
-            continue
 
         targets = [clean_target(x) for x in (job.get("targets") or [])[:MAX_TARGETS_PER_JOB] if clean_target(x)]
         if not targets:
@@ -1211,41 +1265,34 @@ async def run_job_worker(job):
         try:
             await execute_job_step(job, current_target, pre_text=chosen_text)
             step_ms = int((time.perf_counter() - t_start) * 1000)
-            job["ok"] = int(job.get("ok") or 0) + 1
+            ok_c = int(job.get("ok") or 0) + 1
+            job["ok"] = ok_c
+            job["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
             job["t_idx"] = (idx + 1) % len(targets)
             job["sent_burst"] = int(job.get("sent_burst") or 0) + 1
             job["last_step_ms"] = step_ms
-            job["effective_delay_ms"] = max(step_ms, configured_delay_ms)
-            job["heal_state"] = f"server-steady ({configured_delay_ms}ms)"
+            job["effective_delay_ms"] = max(step_ms, int(round(delay_sec * 1000)))
+            job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {job['remaining_count']}" if max_c > 0 else "")
             job["last_error"] = ""
-            if int(job.get("ok") or 0) % 10 == 0:
-                save_jobs()
+
+            if max_c > 0 and ok_c >= max_c:
+                job["running"] = False
+                job["heal_state"] = "completed"
+                add_log(job, f"DONE -> تعداد تعیین‌شده ({max_c}) تکمیل شد")
+            save_jobs()
         except Exception as e:
             step_ms = int((time.perf_counter() - t_start) * 1000)
             err_txt = str(e)
             if is_kicked_error(err_txt):
                 mark_account_kicked(acc_key, err_txt[:80])
-                await asyncio.sleep(0.4)
                 continue
-            if is_session_id_error(err_txt):
-                acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-                if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                    await connect_single_account(acc_obj, force_reconnect=True)
-                job["fail"] = int(job.get("fail") or 0) + 1
-                job["last_step_ms"] = step_ms
-                job["last_error"] = "بازسازی فوری نشست (wrong session ID)"
-                add_log(job, "SESSION-ID RESET -> بازسازی تمیز نشست")
-            else:
-                job["fail"] = int(job.get("fail") or 0) + 1
-                job["last_step_ms"] = step_ms
-                job["effective_delay_ms"] = max(step_ms, configured_delay_ms)
-                job["last_error"] = err_txt[:90]
-                job["t_idx"] = (idx + 1) % len(targets)
-                add_log(job, f"RETRY ({step_ms}ms) -> {err_txt[:70]}")
-
-        elapsed_s = time.monotonic() - cycle_start
-        remaining_s = max(0.01, (configured_delay_ms / 1000.0) - elapsed_s)
-        await asyncio.sleep(remaining_s)
+            job["fail"] = int(job.get("fail") or 0) + 1
+            job["last_step_ms"] = step_ms
+            job["effective_delay_ms"] = max(step_ms, int(round(delay_sec * 1000)))
+            job["last_error"] = err_txt[:90]
+            job["t_idx"] = (idx + 1) % len(targets)
+            add_log(job, f"RETRY ({step_ms}ms) -> {err_txt[:70]}")
+            save_jobs()
 
 
 async def watcher_loop():
@@ -1254,20 +1301,17 @@ async def watcher_loop():
 
     while True:
         try:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.0)
             tick += 1
-            if tick % 8 == 0:
+            if tick % 20 == 0:
                 await ensure_accounts_connected()
-            if tick % 24 == 0:
-                for a in list(accounts):
-                    await check_acc_alive(a["key"])
             if tick % 30 == 0:
                 save_sessions()
                 save_jobs()
                 if groups_by_acc:
                     save_groups_cache()
         except Exception:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.0)
 
 
 async def supervisor():
@@ -1290,6 +1334,7 @@ async def supervisor():
 async def async_main():
     global bot_loop
     bot_loop = asyncio.get_running_loop()
+    push_server_log("SYS", "موتور صف و اتصال سروش روی سرور راه‌اندازی شد")
     asyncio.create_task(supervisor())
     while True:
         await asyncio.sleep(5)
@@ -1301,13 +1346,13 @@ def start_bot_thread():
     while True:
         try:
             loop.run_until_complete(async_main())
-        except Exception:
+        except Exception as ex:
+            push_server_log("ERR", f"ریست حلقه بات: {ex}")
             time.sleep(0.4)
 
 
 @app.route("/")
 @app.route("/health")
-@app.route("/ping")
 def health():
     return "OK", 200
 
@@ -1387,6 +1432,7 @@ def api_switch_account():
             state["kicked_out"] = bool(a.get("kicked"))
             state["soroush_connected"] = is_acc_ready(key)
             state["auth_msg"] = f"اکانت فعال: {a.get('name') or a.get('phone')}"
+            push_server_log("ACC", f"تغییر اکانت فعال به {a.get('name') or a.get('phone')}")
             emit_soroush_event(f"نمایش اکانت تغییر کرد به {a.get('name') or a.get('phone')}")
             save_sessions()
             if not groups_by_acc.get(key):
@@ -1419,6 +1465,7 @@ def api_del_account():
         save_groups_cache()
         jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
         save_jobs()
+        push_server_log("ACC", f"اکانت {removed.get('name') or rkey} حذف شد")
     active_acc_key = accounts[0]["key"] if accounts else ""
     save_sessions()
     state["soroush_connected"] = is_acc_ready(active_acc_key) if active_acc_key else False
@@ -1471,7 +1518,7 @@ def api_fetch_msg():
         "link": clean_link,
         "source_label": f"پیام #{msg_id} از چت {raw_chat}",
         "text": "",
-        "note": "متن از سرور برنگشت؛ متن را وارد کن و «تأیید پیام» بزن.",
+        "note": "متن از سرور برنگشت؛ متن را وارد کن و «تایید محتوای پیام» بزن.",
     })
 
 
@@ -1532,7 +1579,10 @@ def api_add_job():
 
     job_seq += 1
     acc_label = get_acc_label(acc_key)
-    speed_ms = max(40, int(request.args.get("speed_ms") or 1000))
+    delay_sec = parse_delay_seconds(request.args.get("delay_sec"), request.args.get("speed_ms"))
+    speed_ms = int(round(delay_sec * 1000))
+    max_count = max(0, int(request.args.get("max_count") or 0))
+
     job = {
         "id": str(job_seq),
         "acc_key": acc_key,
@@ -1547,21 +1597,24 @@ def api_add_job():
         "targets": targets,
         "t_idx": 0,
         "sent_burst": 0,
+        "delay_sec": delay_sec,
         "speed_ms": speed_ms,
         "last_step_ms": 0,
         "effective_delay_ms": speed_ms,
-        "max_count": max(0, int(request.args.get("max_count") or 0)),
+        "max_count": max_count,
+        "remaining_count": max_count,
         "running": True,
-        "heal_state": f"server-steady ({speed_ms}ms)",
+        "heal_state": f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {max_count}" if max_count > 0 else ""),
         "last_error": "",
         "ok": 0,
         "fail": 0,
-        "logs": [f"[{now_str()}] registered on server ({mode}) for {acc_label} | speed={speed_ms}ms"],
+        "logs": [f"[{now_str()}] registered ({mode}) | interval={delay_sec:g}s | count={max_count or '∞'}"],
     }
     jobs.append(job)
     save_jobs()
+    push_server_log("JOB", f"تسک #{job['id']} ({mode}) با فاصله {delay_sec:g}s و تعداد {max_count or '∞'} روی سرور ثبت شد")
     emit_soroush_event(f"تسک #{job['id']} روی سرور ثبت و شروع شد")
-    return jsonify({"ok": True, "msg": f"تسک {mode} #{job['id']} روی سرور ثبت شد و مستقیم از سرور ارسال می‌شود."})
+    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور ثبت شد و هر {delay_sec:g} ثانیه اجرا می‌شود."})
 
 
 @app.route("/api/job_ctrl")
@@ -1572,6 +1625,11 @@ def api_job_ctrl():
         if j["id"] == jid:
             if act == "toggle":
                 if not j.get("running"):
+                    max_c = max(0, int(j.get("max_count") or 0))
+                    ok_c = max(0, int(j.get("ok") or 0))
+                    if max_c > 0 and ok_c >= max_c:
+                        j["max_count"] = ok_c + max_c
+                        j["remaining_count"] = max_c
                     j_acc = j.get("acc_key") or resolve_acc_key("")
                     if not is_acc_ready(j_acc):
                         acc_obj = next((a for a in accounts if a.get("key") == j_acc), None)
@@ -1583,13 +1641,23 @@ def api_job_ctrl():
                                 except Exception:
                                     pass
                 j["running"] = not j.get("running", False)
-                spd = int(j.get("speed_ms") or 1000)
-                j["heal_state"] = f"server-steady ({spd}ms)" if j["running"] else "paused"
+                d_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
+                rem = max(0, int(j.get("max_count") or 0) - int(j.get("ok") or 0)) if int(j.get("max_count") or 0) > 0 else 0
+                j["heal_state"] = (f"هر {d_sec:g} ثانیه" + (f" | باقی‌مانده: {rem}" if int(j.get("max_count") or 0) > 0 else "")) if j["running"] else "paused"
+                push_server_log("JOB", f"وضعیت تسک #{jid}: {'فعال' if j['running'] else 'متوقف'}")
             elif act == "delete":
                 jobs.remove(j)
+                push_server_log("JOB", f"تسک #{jid} حذف شد")
             break
     save_jobs()
     emit_soroush_event("لیست تسک‌های سرور بروز شد")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/clear_logs")
+def api_clear_logs():
+    server_logs.clear()
+    push_server_log("SYS", "ترمینال سرور پاک‌سازی شد")
     return jsonify({"ok": True})
 
 
@@ -1618,6 +1686,7 @@ def api_state():
             "key": a["key"],
             "name": a["name"],
             "phone": a["phone"],
+            "avatar": a.get("avatar", ""),
             "connected": is_acc_ready(a["key"]),
             "kicked": bool(a.get("kicked")),
             "active": a["key"] == cur_key,
@@ -1625,10 +1694,15 @@ def api_state():
         for a in accounts
     ]
 
-    jobs_clean = [
-        {k: v for k, v in j.items() if not str(k).startswith("_")}
-        for j in jobs
-    ]
+    jobs_clean = []
+    for j in jobs:
+        item = {k: v for k, v in j.items() if not str(k).startswith("_")}
+        max_c = max(0, int(item.get("max_count") or 0))
+        ok_c = max(0, int(item.get("ok") or 0))
+        d_sec = parse_delay_seconds(item.get("delay_sec"), item.get("speed_ms"))
+        item["delay_sec"] = d_sec
+        item["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
+        jobs_clean.append(item)
 
     return jsonify({
         "ping": state["ping"],
@@ -1644,6 +1718,7 @@ def api_state():
         "accounts": acc_list_out,
         "groups": cur_groups,
         "jobs": jobs_clean,
+        "server_logs": list(server_logs),
     })
 
 
@@ -1651,6 +1726,7 @@ accounts[:] = load_sessions()
 groups_by_acc.update(load_groups_cache())
 loaded_jobs = load_jobs()
 jobs[:] = loaded_jobs if isinstance(loaded_jobs, list) else []
+push_server_log("SYS", f"سرور آماده است | اکانت‌ها: {len(accounts)} | تسک‌ها: {len(jobs)}")
 
 Thread(target=start_bot_thread, daemon=True).start()
 
