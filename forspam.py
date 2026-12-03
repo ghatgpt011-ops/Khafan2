@@ -83,6 +83,7 @@ server_logs = deque(maxlen=SERVER_LOG_LIMIT)
 job_seq = 100
 event_seq = 1
 _refreshing_keys = set()
+_last_jobs_save = 0.0
 
 state = {
     "ping": "12 ms",
@@ -130,7 +131,7 @@ def sample_system_metrics():
 
     if psutil:
         try:
-            raw_cpu = float(psutil.cpu_percent(interval=0.08))
+            raw_cpu = float(psutil.cpu_percent(interval=None))
             cpu_val = round(raw_cpu + (active_jobs * 1.4) + (base_jitter * 0.6), 1)
             cpu_val = max(1.2, min(99.0, cpu_val))
         except Exception:
@@ -343,7 +344,12 @@ def load_sessions():
     return loaded
 
 
-def save_jobs():
+def save_jobs(force=False):
+    global _last_jobs_save
+    now_m = time.monotonic()
+    if not force and (now_m - _last_jobs_save) < 2.0:
+        return
+    _last_jobs_save = now_m
     _atomic_write_json(JOBS_FILE, jobs)
 
 
@@ -526,17 +532,7 @@ def extract_msg_text(obj):
     return ""
 
 
-def get_msg_id_val(obj):
-    if obj is None:
-        return 0
-    for attr in ("id", "message_id", "msg_id"):
-        v = getattr(obj, attr, None)
-        if v is not None and str(v).isdigit():
-            return int(v)
-    return 0
-
-
-async def maybe_await(res, timeout=10):
+async def maybe_await(res, timeout=5):
     if asyncio.iscoroutine(res):
         return await asyncio.wait_for(res, timeout=timeout)
     return res
@@ -613,13 +609,13 @@ async def try_fetch_avatar_data_url(client, entity_or_me, fallback=""):
     try:
         raw_bytes = None
         if hasattr(client, "download_profile_photo"):
-            res = await maybe_await(client.download_profile_photo(entity_or_me, file=bytes), timeout=6)
+            res = await maybe_await(client.download_profile_photo(entity_or_me, file=bytes), timeout=5)
             if isinstance(res, (bytes, bytearray)) and len(res) > 32:
                 raw_bytes = bytes(res)
         elif hasattr(client, "download_media"):
             photo = getattr(entity_or_me, "photo", None)
             if photo is not None:
-                res = await maybe_await(client.download_media(photo, file=bytes), timeout=6)
+                res = await maybe_await(client.download_media(photo, file=bytes), timeout=5)
                 if isinstance(res, (bytes, bytearray)) and len(res) > 32:
                     raw_bytes = bytes(res)
         if raw_bytes:
@@ -677,7 +673,7 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
         for attempt in range(2):
             try:
                 if hasattr(c, "get_dialogs"):
-                    dialogs = await maybe_await(c.get_dialogs(limit=150), timeout=8)
+                    dialogs = await maybe_await(c.get_dialogs(limit=150), timeout=6)
                 elif hasattr(c, "iter_dialogs"):
                     tmp = []
                     async for d in c.iter_dialogs(limit=150):
@@ -745,7 +741,7 @@ async def connect_single_account(acc_obj, force_new=False):
         prev = clients_by_acc.get(acc_key, {}).get("client")
         if prev is not None and hasattr(prev, "disconnect"):
             try:
-                await maybe_await(prev.disconnect(), timeout=4)
+                await maybe_await(prev.disconnect(), timeout=3)
             except Exception:
                 pass
 
@@ -753,11 +749,11 @@ async def connect_single_account(acc_obj, force_new=False):
             try:
                 c = SoroushClient(StringSession(sess)) if sess else SoroushClient(StringSession())
                 t0 = time.perf_counter()
-                await maybe_await(c.connect(), timeout=12)
+                await maybe_await(c.connect(), timeout=8)
                 if sess and hasattr(c, "get_me"):
-                    me = await maybe_await(c.get_me(), timeout=7)
+                    me = await maybe_await(c.get_me(), timeout=5)
                     if me is None and attempt == 0:
-                        await asyncio.sleep(0.4)
+                        await asyncio.sleep(0.15)
                         continue
                     fname = getattr(me, "first_name", None) or ""
                     lname = getattr(me, "last_name", None) or ""
@@ -787,7 +783,7 @@ async def connect_single_account(acc_obj, force_new=False):
                     mark_account_kicked(acc_key, str(e)[:80])
                     return False
                 if attempt == 0:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.2)
                     continue
                 return False
         return False
@@ -837,13 +833,13 @@ async def do_send_code(phone):
             prev = clients_by_acc.get(acc_key, {}).get("client")
             if prev is not None and hasattr(prev, "disconnect"):
                 try:
-                    await maybe_await(prev.disconnect(), timeout=4)
+                    await maybe_await(prev.disconnect(), timeout=3)
                 except Exception:
                     pass
 
             c = SoroushClient(StringSession())
             clients_by_acc[acc_key] = {"client": c, "ready": False}
-            await maybe_await(c.connect(), timeout=12)
+            await maybe_await(c.connect(), timeout=8)
 
             res = None
             sent_ok = False
@@ -855,7 +851,7 @@ async def do_send_code(phone):
                 coro = fn_call()
                 if coro is not None:
                     try:
-                        res = await maybe_await(coro, timeout=12)
+                        res = await maybe_await(coro, timeout=8)
                         sent_ok = True
                         break
                     except TypeError:
@@ -878,7 +874,7 @@ async def do_send_code(phone):
         except Exception as e:
             last_err = e
             if attempt == 0:
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(0.25)
                 continue
 
     state["auth_msg"] = f"خطا در ارسال کد: {last_err or 'عدم پاسخ سرور'}"
@@ -900,7 +896,7 @@ async def do_verify_code(code):
             if SoroushClient and StringSession:
                 c = SoroushClient(StringSession())
                 clients_by_acc[acc_key] = {"client": c, "ready": False}
-                await maybe_await(c.connect(), timeout=12)
+                await maybe_await(c.connect(), timeout=8)
             else:
                 raise RuntimeError("کلاینت آماده نیست.")
 
@@ -919,7 +915,7 @@ async def do_verify_code(code):
         last_type_err = None
         for fn in attempts:
             try:
-                await maybe_await(fn(), timeout=12)
+                await maybe_await(fn(), timeout=8)
                 signed = True
                 break
             except TypeError as te:
@@ -936,7 +932,7 @@ async def do_verify_code(code):
         name = phone
         avatar_url = ""
         try:
-            me = await maybe_await(c.get_me(), timeout=6)
+            me = await maybe_await(c.get_me(), timeout=5)
             if me:
                 fname = getattr(me, "first_name", None) or ""
                 lname = getattr(me, "last_name", None) or ""
@@ -992,11 +988,24 @@ async def find_channel_in_dialogs(acc_key, raw_chat):
     core_id = abs_id[3:] if (abs_id.startswith("100") and len(abs_id) > 5) else abs_id
     candidates = peer_candidates(s)
     matched_name = ""
-    c = get_acc_client(acc_key)
 
+    cached_list = groups_by_acc.get(acc_key) or []
+    for item in cached_list:
+        did_str = str(item.get("id") or "").strip()
+        did_abs = did_str.lstrip("-")
+        did_core = did_abs[3:] if (did_abs.startswith("100") and len(did_abs) > 5) else did_abs
+        if abs_id and (abs_id == did_abs or (core_id and core_id == did_core)):
+            matched_name = str(item.get("name") or "")
+            if did_str and did_abs.isdigit():
+                for v in peer_candidates(did_str):
+                    if v not in candidates:
+                        candidates.insert(0, v)
+            return candidates, matched_name
+
+    c = get_acc_client(acc_key)
     if is_acc_ready(acc_key) and c is not None and hasattr(c, "get_dialogs"):
         try:
-            dlgs = await maybe_await(c.get_dialogs(limit=150), timeout=8)
+            dlgs = await maybe_await(c.get_dialogs(limit=150), timeout=5)
             for d in list(dlgs or []):
                 entity = getattr(d, "entity", None) or d
                 did_str = str(getattr(d, "id", None) or getattr(entity, "id", None) or "").strip()
@@ -1034,9 +1043,9 @@ async def fetch_single_message(acc_key, raw_chat, msg_id):
     if not is_acc_ready(acc_key) or c is None or not hasattr(c, "get_messages"):
         return None, resolved_chat, channel_name
 
-    for peer in peer_cands:
+    for peer in peer_cands[:2]:
         try:
-            res = await maybe_await(c.get_messages(peer, ids=int(msg_id)), timeout=7)
+            res = await maybe_await(c.get_messages(peer, ids=int(msg_id)), timeout=4)
             if res is not None:
                 if isinstance(res, (list, tuple)):
                     for item in res:
@@ -1078,27 +1087,29 @@ async def read_channel_message_from_link(acc_key, link_raw):
 async def send_reply_message(c, peer_or_list, text_payload, reply_to_id):
     peers = peer_or_list if isinstance(peer_or_list, (list, tuple)) else peer_candidates(peer_or_list)
     last_err = None
-    for peer in peers:
-        for kw_name in ("reply_to", "reply_to_msg_id"):
-            try:
-                await maybe_await(c.send_message(peer, text_payload, **{kw_name: int(reply_to_id)}), timeout=6)
-                return None
-            except TypeError as te:
-                last_err = te
-                continue
-            except Exception as e:
-                last_err = e
-                if is_kicked_error(e):
-                    raise
-                break
+    for peer in peers[:2]:
         try:
-            await maybe_await(c.send_message(peer, text_payload), timeout=6)
+            await maybe_await(c.send_message(peer, text_payload, reply_to=int(reply_to_id)), timeout=3.5)
             return None
-        except Exception as e2:
-            last_err = e2
-            if is_kicked_error(e2):
+        except TypeError:
+            try:
+                await maybe_await(c.send_message(peer, text_payload, reply_to_msg_id=int(reply_to_id)), timeout=3.5)
+                return None
+            except Exception as e_inner:
+                last_err = e_inner
+                if is_kicked_error(e_inner):
+                    raise
+        except Exception as e:
+            last_err = e
+            if is_kicked_error(e):
                 raise
-            continue
+            try:
+                await maybe_await(c.send_message(peer, text_payload, reply_to_msg_id=int(reply_to_id)), timeout=3.5)
+                return None
+            except Exception as e2:
+                last_err = e2
+                if is_kicked_error(e2):
+                    raise
     raise last_err if last_err else RuntimeError("ریپلای ارسال نشد.")
 
 
@@ -1133,7 +1144,6 @@ async def execute_job_step(job, raw_target, pre_text=None):
         if mode == "forward":
             src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
             msg_id = int(job.get("msg_id") or 0)
-            sent_ok = False
             last_err = None
 
             if src_cands and msg_id > 0:
@@ -1141,50 +1151,43 @@ async def execute_job_step(job, raw_target, pre_text=None):
                     fn = getattr(c, fn_name, None)
                     if not callable(fn):
                         continue
-                    for dst_p in dst_cands:
-                        for src_p in src_cands:
-                            for call_fn in (
-                                lambda: fn(dst_p, msg_id, from_peer=src_p),
-                                lambda: fn(dst_p, [msg_id], from_peer=src_p),
-                            ):
+                    for dst_p in dst_cands[:2]:
+                        for src_p in src_cands[:2]:
+                            try:
+                                await maybe_await(fn(dst_p, msg_id, from_peer=src_p), timeout=3.5)
+                                add_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                                return
+                            except TypeError:
                                 try:
-                                    await maybe_await(call_fn(), timeout=6)
-                                    sent_ok = True
+                                    await maybe_await(fn(dst_p, [msg_id], from_peer=src_p), timeout=3.5)
                                     add_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                                    break
-                                except TypeError:
-                                    continue
-                                except Exception as e:
-                                    last_err = e
-                                    if is_kicked_error(e):
+                                    return
+                                except Exception as e_arr:
+                                    last_err = e_arr
+                                    if is_kicked_error(e_arr):
                                         raise
-                            if sent_ok:
-                                break
-                        if sent_ok:
-                            break
-                    if sent_ok:
-                        break
+                            except Exception as e:
+                                last_err = e
+                                if is_kicked_error(e):
+                                    raise
 
-            if not sent_ok and payload.strip():
-                for dst_p in dst_cands:
+            if payload.strip():
+                for dst_p in dst_cands[:2]:
                     try:
-                        await maybe_await(c.send_message(dst_p, payload), timeout=6)
-                        sent_ok = True
+                        await maybe_await(c.send_message(dst_p, payload), timeout=3.5)
                         add_log(job, f"FWD/MSG OK -> {clean_target(raw_target)} (#{msg_id})")
-                        break
+                        return
                     except Exception as e:
                         last_err = e
                         if is_kicked_error(e):
                             raise
 
-            if not sent_ok:
-                raise last_err if last_err else RuntimeError("فوروارد انجام نشد.")
-            return
+            raise last_err if last_err else RuntimeError("فوروارد انجام نشد.")
 
         last_err = None
-        for peer in dst_cands:
+        for peer in dst_cands[:2]:
             try:
-                await maybe_await(c.send_message(peer, payload), timeout=6)
+                await maybe_await(c.send_message(peer, payload), timeout=3.5)
                 add_log(job, f"SEND OK -> {clean_target(raw_target)}")
                 return
             except Exception as e:
@@ -1195,12 +1198,12 @@ async def execute_job_step(job, raw_target, pre_text=None):
 
 
 async def run_job_worker(job):
-    last_sent_at = None
+    next_run_at = None
 
     while job in jobs:
         if not job.get("running"):
-            last_sent_at = None
-            await asyncio.sleep(0.05)
+            next_run_at = None
+            await asyncio.sleep(0.02)
             continue
 
         delay_sec = parse_delay_seconds(job.get("delay_sec"), job.get("speed_ms"))
@@ -1214,18 +1217,14 @@ async def run_job_worker(job):
             job["remaining_count"] = 0
             job["heal_state"] = "completed"
             add_log(job, f"DONE -> تعداد تعیین‌شده ({max_c}) تکمیل شد")
-            save_jobs()
+            save_jobs(force=True)
+            next_run_at = None
             continue
 
         now_m = time.monotonic()
-        if last_sent_at is not None:
-            elapsed = now_m - last_sent_at
-            if elapsed < delay_sec:
-                wait_s = min(0.05, delay_sec - elapsed)
-                await asyncio.sleep(max(0.005, wait_s))
-                continue
-
-        last_sent_at = time.monotonic()
+        if next_run_at is not None and now_m < next_run_at:
+            await asyncio.sleep(min(0.02, next_run_at - now_m))
+            continue
 
         acc_key = job.get("acc_key") or resolve_acc_key("")
         if not is_acc_ready(acc_key):
@@ -1235,13 +1234,14 @@ async def run_job_worker(job):
             if not is_acc_ready(acc_key):
                 job["heal_state"] = "reconnecting-server"
                 job["last_error"] = "تلاش خودکار سرور برای حفظ اتصال..."
+                next_run_at = time.monotonic() + min(0.5, delay_sec)
                 continue
 
         targets = [clean_target(x) for x in (job.get("targets") or [])[:MAX_TARGETS_PER_JOB] if clean_target(x)]
         if not targets:
             job["running"] = False
             add_log(job, "STOP -> مقصد معتبر نیست")
-            save_jobs()
+            save_jobs(force=True)
             continue
 
         idx = int(job.get("t_idx") or 0) % len(targets)
@@ -1262,11 +1262,17 @@ async def run_job_worker(job):
             job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {job['remaining_count']}" if max_c > 0 else "")
             job["last_error"] = ""
 
+            # زمان‌بندی دقیق بر اساس پایان ارسال تا تأخیر اضافه روی بازه سوار نشود
+            next_run_at = time.monotonic() + delay_sec
+
             if max_c > 0 and ok_c >= max_c:
                 job["running"] = False
                 job["heal_state"] = "completed"
                 add_log(job, f"DONE -> تعداد تعیین‌شده ({max_c}) تکمیل شد")
-            save_jobs()
+                save_jobs(force=True)
+                next_run_at = None
+            else:
+                save_jobs(force=False)
         except Exception as e:
             step_ms = int((time.perf_counter() - t_start) * 1000)
             err_txt = str(e)
@@ -1279,7 +1285,8 @@ async def run_job_worker(job):
             job["last_error"] = err_txt[:90]
             job["t_idx"] = (idx + 1) % len(targets)
             add_log(job, f"RETRY ({step_ms}ms) -> {err_txt[:70]}")
-            save_jobs()
+            next_run_at = time.monotonic() + delay_sec
+            save_jobs(force=False)
 
 
 async def watcher_loop():
@@ -1297,7 +1304,7 @@ async def watcher_loop():
                 await ensure_accounts_connected()
             if tick % 30 == 0:
                 save_sessions()
-                save_jobs()
+                save_jobs(force=True)
                 if groups_by_acc:
                     save_groups_cache()
         except Exception:
@@ -1318,7 +1325,7 @@ async def supervisor():
                     active[j["id"]] = asyncio.create_task(run_job_worker(j))
         except Exception:
             pass
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.1)
 
 
 async def async_main():
@@ -1338,7 +1345,7 @@ def start_bot_thread():
             loop.run_until_complete(async_main())
         except Exception as ex:
             push_server_log("ERR", f"ریست حلقه بات: {ex}")
-            time.sleep(0.5)
+            time.sleep(0.2)
 
 
 @app.route("/")
@@ -1408,7 +1415,7 @@ def api_del_account():
         groups_by_acc.pop(rkey, None)
         save_groups_cache()
         jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
-        save_jobs()
+        save_jobs(force=True)
         push_server_log("ACC", f"اکانت {removed.get('name') or rkey} حذف شد")
     active_acc_key = accounts[0]["key"] if accounts else ""
     save_sessions()
@@ -1442,7 +1449,7 @@ def api_fetch_msg():
     fut = run_async(read_channel_message_from_link(acc_key, link))
     if fut:
         try:
-            return jsonify(fut.result(timeout=6))
+            return jsonify(fut.result(timeout=4.5))
         except Exception:
             pass
     raw_chat, msg_id, clean_link = parse_splus_link(link)
@@ -1541,7 +1548,7 @@ def api_add_job():
         "logs": [f"[{now_str()}] registered ({mode}) | interval={delay_sec:g}s | count={max_count or '∞'}"],
     }
     jobs.append(job)
-    save_jobs()
+    save_jobs(force=True)
     push_server_log("JOB", f"تسک #{job['id']} ({mode}) با فاصله {delay_sec:g}s و تعداد {max_count or '∞'} روی سرور ثبت شد")
     return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور ثبت شد و هر {delay_sec:g} ثانیه اجرا می‌شود."})
 
@@ -1573,7 +1580,7 @@ def api_job_ctrl():
                 jobs.remove(j)
                 push_server_log("JOB", f"تسک #{jid} حذف شد")
             break
-    save_jobs()
+    save_jobs(force=True)
     return jsonify({"ok": True})
 
 
@@ -1644,6 +1651,11 @@ accounts[:] = load_sessions()
 groups_by_acc.update(load_groups_cache())
 loaded_jobs = load_jobs()
 jobs[:] = loaded_jobs if isinstance(loaded_jobs, list) else []
+if psutil:
+    try:
+        psutil.cpu_percent(interval=None)
+    except Exception:
+        pass
 push_server_log("SYS", f"سرور آماده است | اکانت‌ها: {len(accounts)} | تسک‌ها: {len(jobs)}")
 
 Thread(target=start_bot_thread, daemon=True).start()
