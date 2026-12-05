@@ -59,6 +59,8 @@ SERVER_LOG_LIMIT = 200
 KICK_KEYWORDS = (
     "session_revoked",
     "auth_key_unregistered",
+    "the key is not registered",
+    "key is not registered",
     "session expired",
     "session_expired",
     "user_deactivated",
@@ -239,14 +241,14 @@ def parse_delay_seconds(raw_sec, raw_ms=None):
         try:
             val = float(str(raw_sec).strip())
             if val > 0:
-                return max(0.2, min(3600.0, val))
+                return max(0.5, min(3600.0, val))
         except Exception:
             pass
     if raw_ms is not None and str(raw_ms).strip() != "":
         try:
             ms_val = float(str(raw_ms).strip())
             if ms_val > 0:
-                return max(0.2, min(3600.0, ms_val / 1000.0))
+                return max(0.5, min(3600.0, ms_val / 1000.0))
         except Exception:
             pass
     return 2.0
@@ -535,7 +537,7 @@ def is_kicked_error(err):
     return any(k in txt for k in KICK_KEYWORDS)
 
 
-def mark_account_kicked(acc_key, reason="اکانت از سشن خارج شد."):
+def mark_account_kicked(acc_key, reason="سشن اکانت روی سرور باطل شد؛ دوباره لاگین کنید."):
     for a in accounts:
         if a.get("key") == acc_key:
             a["connected"] = False
@@ -543,13 +545,22 @@ def mark_account_kicked(acc_key, reason="اکانت از سشن خارج شد.")
             a["session"] = ""
     clients_by_acc.pop(acc_key, None)
     save_sessions()
+
+    for j in jobs:
+        if (j.get("acc_key") or resolve_acc_key("")) == acc_key and j.get("running"):
+            j["running"] = False
+            j["heal_state"] = "نیاز به ورود مجدد اکانت"
+            j["last_error"] = "کلید سشن ثبت‌شده نیست؛ دوباره شماره و کد بزنید."
+            add_log(j, "PAUSE -> سشن اکانت روی سرور باطل شد؛ نیاز به لاگین مجدد")
+    save_jobs(force=True)
+
     push_server_log("AUTH", f"اکانت {acc_key} از سشن خارج شد: {reason}")
 
     if acc_key == active_acc_key:
         state["soroush_connected"] = False
         state["kicked_out"] = True
-        state["healer_status"] = "خارج شده از اکانت"
-        state["auth_msg"] = f"خروج از اکانت تشخیص داده شد: {reason}"
+        state["healer_status"] = "نیاز به ورود مجدد"
+        state["auth_msg"] = f"سشن اکانت منقضی/باطل شد: {reason}"
     emit_soroush_event("وضعیت اکانت تغییر کرد")
 
 
@@ -716,6 +727,8 @@ async def connect_single_account(acc_obj, force_new=False):
     sess = (acc_obj.get("session") or "").strip()
     if not sess and not force_new:
         return False
+    if acc_obj.get("kicked") and not force_new:
+        return False
 
     lock = get_conn_lock(acc_key)
     async with lock:
@@ -735,14 +748,15 @@ async def connect_single_account(acc_obj, force_new=False):
             await maybe_await(c.connect(), timeout=7)
             if sess and hasattr(c, "get_me"):
                 me = await maybe_await(c.get_me(), timeout=4.5)
-                if me is not None:
-                    fname = getattr(me, "first_name", None) or ""
-                    lname = getattr(me, "last_name", None) or ""
-                    full_name = f"{fname} {lname}".strip() or acc_obj.get("name") or acc_obj.get("phone") or acc_key
-                    acc_obj["name"] = str(full_name)
-                    av = await try_fetch_avatar_data_url(c, me, fallback=acc_obj.get("avatar", ""))
-                    if av:
-                        acc_obj["avatar"] = av
+                if me is None:
+                    raise RuntimeError("نشست نامعتبر است.")
+                fname = getattr(me, "first_name", None) or ""
+                lname = getattr(me, "last_name", None) or ""
+                full_name = f"{fname} {lname}".strip() or acc_obj.get("name") or acc_obj.get("phone") or acc_key
+                acc_obj["name"] = str(full_name)
+                av = await try_fetch_avatar_data_url(c, me, fallback=acc_obj.get("avatar", ""))
+                if av:
+                    acc_obj["avatar"] = av
 
             acc_obj["connected"] = True
             acc_obj["kicked"] = False
@@ -1076,7 +1090,7 @@ async def execute_job_step(job, raw_target, pre_text=None):
                 await connect_single_account(acc_obj)
                 c = get_acc_client(acc_key)
         if not is_acc_ready(acc_key) or c is None:
-            raise RuntimeError("در حال اتصال مجدد مستقیم روی سرور...")
+            raise RuntimeError("اکانت متصل نیست یا نیاز به لاگین مجدد دارد.")
 
         mode = job.get("mode") or "spam"
         payload = str(pre_text if pre_text is not None else (job.get("payload") or ""))
@@ -1154,14 +1168,22 @@ async def run_job_worker(job):
             continue
 
         acc_key = job.get("acc_key") or resolve_acc_key("")
+        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+        if acc_obj and acc_obj.get("kicked"):
+            job["running"] = False
+            job["heal_state"] = "نیاز به ورود مجدد اکانت"
+            job["last_error"] = "سشن اکانت روی سرور باطل شد؛ دوباره لاگین کنید."
+            save_jobs(force=True)
+            next_run_at = None
+            continue
+
         if not is_acc_ready(acc_key):
-            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
             if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
                 await connect_single_account(acc_obj)
             if not is_acc_ready(acc_key):
                 job["heal_state"] = "reconnecting-server"
                 job["last_error"] = "تلاش خودکار سرور برای حفظ اتصال..."
-                next_run_at = time.monotonic() + max(1.0, delay_sec)
+                next_run_at = time.monotonic() + max(1.5, delay_sec)
                 continue
 
         targets = [clean_target(x) for x in (job.get("targets") or [])[:MAX_TARGETS_PER_JOB] if clean_target(x)]
@@ -1190,7 +1212,6 @@ async def run_job_worker(job):
             job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {job['remaining_count']}" if max_c > 0 else "")
             job["last_error"] = ""
 
-            # دقیقاً پس از پایان ارسال، delay_sec ثانیه صبر می‌کند تا سرعت تغییر نکند
             next_run_at = time.monotonic() + delay_sec
 
             if max_c > 0 and ok_c >= max_c:
@@ -1216,9 +1237,7 @@ async def run_job_worker(job):
             job["t_idx"] = (idx + 1) % len(targets)
             add_log(job, f"RETRY ({step_ms}ms) -> {err_txt[:70]}")
 
-            # اگر خطاهای پیاپی رخ داد، سوکت را یک‌بار تازه می‌کنیم تا در اجرای طولانی‌مدت گیر نکند
             if consecutive_fails in (4, 12):
-                acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
                 if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
                     await connect_single_account(acc_obj, force_new=True)
 
@@ -1505,8 +1524,11 @@ def api_job_ctrl():
                         j["max_count"] = ok_c + max_c
                         j["remaining_count"] = max_c
                     j_acc = j.get("acc_key") or resolve_acc_key("")
+                    acc_obj = next((a for a in accounts if a.get("key") == j_acc), None)
+                    if acc_obj and acc_obj.get("kicked"):
+                        j["last_error"] = "اکانت نیاز به ورود مجدد شماره و کد دارد."
+                        break
                     if not is_acc_ready(j_acc):
-                        acc_obj = next((a for a in accounts if a.get("key") == j_acc), None)
                         if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
                             schedule_bg(connect_single_account(acc_obj))
                 j["running"] = not j.get("running", False)
